@@ -1,0 +1,393 @@
+{
+  "name": "WhatsApp Evolution API to Twenty CRM",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "evolution-webhook",
+        "responseMode": "usingRespondToWebhookNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "webhook_trigger",
+      "name": "Evolution API Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [250, 300],
+      "webhookId": "evolution-whatsapp-webhook"
+    }, 
+    {
+      "parameters": {
+        "jsCode": "// Validate and extract WhatsApp message data from Evolution API webhook\nconst items = $input.all();\nconst validMessages = [];\n\nfor (const item of items) {\n  try {\n    const body = item.json.body || item.json;\n    \n    // Check if this is a MESSAGES_UPSERT event\n    if (body.event !== 'messages.upsert') {\n      console.log('Skipping non-message event:', body.event);\n      continue;\n    }\n    \n    const data = body.data;\n    if (!data || !data.key || !data.message) {\n      console.log('Missing required message data');\n      continue;\n    }\n    \n    // Skip outgoing messages (fromMe: true)\n    if (data.key.fromMe === true) {\n      console.log('Skipping outgoing message');\n      continue;\n    }\n    \n    // Extract phone number (remove @s.whatsapp.net suffix)\n    const phone = data.key.remoteJid.replace('@s.whatsapp.net', '').replace('@g.us', '');\n    \n    // Normalize phone to E.164 format\n    let normalizedPhone = phone.replace(/\\D/g, '');\n    if (!normalizedPhone.startsWith('+')) {\n      normalizedPhone = '+' + normalizedPhone;\n    }\n    \n    // Extract message content based on type\n    let messageContent = '';\n    let messageType = 'unknown';\n    \n    if (data.message.conversation) {\n      messageContent = data.message.conversation;\n      messageType = 'text';\n    } else if (data.message.extendedTextMessage) {\n      messageContent = data.message.extendedTextMessage.text;\n      messageType = 'text';\n    } else if (data.message.imageMessage) {\n      messageContent = data.message.imageMessage.caption || 'Image received';\n      messageType = 'image';\n    } else if (data.message.audioMessage) {\n      messageContent = 'Audio message received';\n      messageType = 'audio';\n    } else if (data.message.videoMessage) {\n      messageContent = data.message.videoMessage.caption || 'Video received';\n      messageType = 'video';\n    } else if (data.message.documentMessage) {\n      messageContent = `Document: ${data.message.documentMessage.title || 'Unnamed'}`;\n      messageType = 'document';\n    } else if (data.message.locationMessage) {\n      const loc = data.message.locationMessage;\n      messageContent = `Location: ${loc.name || ''} (${loc.degreesLatitude}, ${loc.degreesLongitude})`;\n      messageType = 'location';\n    } else if (data.message.contactMessage) {\n      messageContent = `Contact shared: ${data.message.contactMessage.displayName}`;\n      messageType = 'contact';\n    }\n    \n    // Create validated message object\n    validMessages.push({\n      json: {\n        phone: normalizedPhone,\n        whatsappId: data.key.remoteJid,\n        messageId: data.key.id,\n        messageContent: messageContent,\n        messageType: messageType,\n        timestamp: new Date(parseInt(data.messageTimestamp) * 1000).toISOString(),\n        instanceName: body.instance || 'default',\n        rawMessage: data.message,\n        threadId: `whatsapp_${phone}`\n      }\n    });\n    \n  } catch (error) {\n    console.error('Error processing message:', error);\n    // Store error for debugging\n    validMessages.push({\n      json: {\n        error: error.message,\n        rawData: item.json,\n        processedAt: new Date().toISOString()\n      }\n    });\n  }\n}\n\nif (validMessages.length === 0) {\n  return [{\n    json: {\n      status: 'no_valid_messages',\n      timestamp: new Date().toISOString()\n    }\n  }];\n}\n\nreturn validMessages;"
+      },
+      "id": "validate_extract",
+      "name": "Validate & Extract Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.phone }}",
+              "operation": "isNotEmpty"
+            },
+            {
+              "value1": "={{ $json.messageContent }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "check_valid",
+      "name": "Check Valid Message",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "url": "={{ $credentials.twentyCrm.baseUrl }}/rest/people",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "filter",
+              "value": "={{ JSON.stringify({ phone: { eq: $json.phone } }) }}"
+            },
+            {
+              "name": "limit",
+              "value": "1"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "find_contact",
+      "name": "Find Existing Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [850, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "twenty-crm-api",
+          "name": "Twenty CRM API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.data ? $json.data.length : 0 }}",
+              "operation": "equal",
+              "value2": 0
+            }
+          ]
+        }
+      },
+      "id": "contact_exists",
+      "name": "Contact Exists?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1050, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $credentials.twentyCrm.baseUrl }}/rest/people",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "phone",
+              "value": "={{ $('Validate & Extract Message').item.json.phone }}"
+            },
+            {
+              "name": "name",
+              "value": "=WhatsApp User {{ $('Validate & Extract Message').item.json.phone.slice(-4) }}"
+            },
+            {
+              "name": "createdBy",
+              "value": "n8n-whatsapp-integration"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "create_contact",
+      "name": "Create New Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1250, 100],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "twenty-crm-api",
+          "name": "Twenty CRM API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract contact ID from either new or existing contact\nconst items = $input.all();\nconst processedItems = [];\n\nfor (const item of items) {\n  let contactId;\n  let contactData;\n  \n  // Check if this is from the find operation (existing contact)\n  if (item.json.data && item.json.data.length > 0) {\n    contactId = item.json.data[0].id;\n    contactData = item.json.data[0];\n  } \n  // Or from create operation (new contact)\n  else if (item.json.id) {\n    contactId = item.json.id;\n    contactData = item.json;\n  }\n  // Handle error case\n  else {\n    console.error('No contact ID found:', item.json);\n    continue;\n  }\n  \n  // Get original message data\n  const messageData = $('Validate & Extract Message').item.json;\n  \n  processedItems.push({\n    json: {\n      contactId: contactId,\n      contactData: contactData,\n      messageData: messageData\n    }\n  });\n}\n\nreturn processedItems;"
+      },
+      "id": "extract_contact",
+      "name": "Extract Contact ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1450, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $credentials.twentyCrm.baseUrl }}/rest/notes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "title",
+              "value": "=WhatsApp {{ $json.messageData.messageType }}"
+            },
+            {
+              "name": "body",
+              "value": "={{ $json.messageData.messageContent }}\n\n---\nReceived: {{ $json.messageData.timestamp }}\nMessage ID: {{ $json.messageData.messageId }}\nType: {{ $json.messageData.messageType }}"
+            },
+            {
+              "name": "noteTargets",
+              "value": "={{ JSON.stringify([{ personId: $json.contactId }]) }}"
+            },
+            {
+              "name": "createdBy",
+              "value": "whatsapp-integration"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "save_message",
+      "name": "Save Message as Note",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1650, 200],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "twenty-crm-api",
+          "name": "Twenty CRM API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"success\",\n  \"message\": \"WhatsApp message processed\",\n  \"contactId\": \"{{ $json.contactId }}\",\n  \"noteId\": \"{{ $json.id }}\",\n  \"timestamp\": \"{{ new Date().toISOString() }}\"\n}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "parameters": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "webhook_response",
+      "name": "Webhook Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1850, 200]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"error\",\n  \"message\": \"Invalid message data\",\n  \"timestamp\": \"{{ new Date().toISOString() }}\"\n}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "error_response",
+      "name": "Error Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [850, 450]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.logEndpoint || 'https://your-logging-service.com/log' }}",
+        "authentication": "none",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "level",
+              "value": "error"
+            },
+            {
+              "name": "service",
+              "value": "whatsapp-twenty-integration"
+            },
+            {
+              "name": "error",
+              "value": "={{ $json.error }}"
+            },
+            {
+              "name": "context",
+              "value": "={{ JSON.stringify($json) }}"
+            },
+            {
+              "name": "timestamp",
+              "value": "={{ new Date().toISOString() }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 5000
+        },
+        "continueOnFail": true
+      },
+      "id": "log_error",
+      "name": "Log Error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1250, 400]
+    }
+  ],
+  "connections": {
+    "Evolution API Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate & Extract Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Extract Message": {
+      "main": [
+        [
+          {
+            "node": "Check Valid Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Valid Message": {
+      "main": [
+        [
+          {
+            "node": "Find Existing Contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Existing Contact": {
+      "main": [
+        [
+          {
+            "node": "Contact Exists?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Contact Exists?": {
+      "main": [
+        [
+          {
+            "node": "Create New Contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Extract Contact ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create New Contact": {
+      "main": [
+        [
+          {
+            "node": "Extract Contact ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Contact ID": {
+      "main": [
+        [
+          {
+            "node": "Save Message as Note",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Message as Note": {
+      "main": [
+        [
+          {
+            "node": "Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "error-handler-workflow-id"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "WhatsApp",
+      "createdAt": "2025-02-01T00:00:00.000Z"
+    },
+    {
+      "name": "Twenty CRM",
+      "createdAt": "2025-02-01T00:00:00.000Z"
+    }
+  ],
+  "triggerCount": 0,
+  "versionId": "1.0.0"
+}
