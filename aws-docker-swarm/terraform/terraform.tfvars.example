@@ -1,0 +1,23 @@
+# AWS Configuration
+aws_region = "us-east-1"
+
+# Project
+project_name = "docker-swarm"
+
+# Network
+vpc_cidr           = "10.0.0.0/16"
+public_subnet_cidr = "10.0.1.0/24"
+
+# Instance types
+manager_instance_type = "t3.medium"
+worker_instance_type  = "t3.small"
+
+# SSH Key (must exist in AWS)
+key_name = "your-key-name"
+
+# Restrict SSH access to your IP (recommended)
+# Find your IP: curl ifconfig.me
+allowed_ssh_cidr = "YOUR_IP/32"
+
+# Domain for Traefik routing
+domain = "example.com"
